@@ -1,0 +1,11 @@
+# 真实账号配置，包含长期登录凭据
+/configs/*.yaml
+/configs/*.yml
+!/configs/account.example.yaml
+
+# 运行日志与构建产物
+/logs/
+/bin/
+/doubao-signin
+*.exe
+*.test
