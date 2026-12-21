@@ -139,15 +139,15 @@ func initSignerVM() (*goja.Runtime, error) {
 	if _, err := vm.RunString(bdmsSDK); err != nil {
 		return nil, fmt.Errorf("load bdms sdk: %w", err)
 	}
-	if _, err := vm.RunString(`window.bdms.init({aid:582478,pageId:26930,paths:{include:['/alice'],exclude:[]},ic:13,ddrt:13});`); err != nil {
+	if _, err := vm.RunString(`window.bdms.init({aid:582478,pageId:26930,paths:{include:['/alice','/passport'],exclude:[]},ic:13,ddrt:13});`); err != nil {
 		return nil, fmt.Errorf("init bdms sdk: %w", err)
 	}
 	if _, err := vm.RunString(`
-function __signURL(rawURL, cookieString) {
+function __signURL(rawURL, cookieString, method) {
   __cookie = String(cookieString || '');
   __logs = [];
   var x = new XMLHttpRequest();
-  x.open('POST', String(rawURL), true);
+  x.open(String(method || 'POST'), String(rawURL), true);
   x.setRequestHeader('Content-Type', 'application/json');
   x.setRequestHeader('Agw-Js-Conv', 'str');
   x.send('{}');
@@ -178,13 +178,18 @@ func New() (*Signer, error) {
 // SignURL returns rawURL with an a_bogus query parameter appended by bdms.
 // rawURL must already contain all business/common query parameters, including msToken.
 func (s *Signer) SignURL(rawURL, cookieString string) (string, error) {
+	return s.SignRequest("POST", rawURL, cookieString)
+}
+
+// SignRequest is like SignURL but signs the request using the given HTTP method.
+func (s *Signer) SignRequest(method, rawURL, cookieString string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn, ok := goja.AssertFunction(s.vm.Get("__signURL"))
 	if !ok {
 		return "", fmt.Errorf("sign helper missing")
 	}
-	val, err := fn(goja.Undefined(), s.vm.ToValue(rawURL), s.vm.ToValue(cookieString))
+	val, err := fn(goja.Undefined(), s.vm.ToValue(rawURL), s.vm.ToValue(cookieString), s.vm.ToValue(method))
 	if err != nil {
 		return "", fmt.Errorf("sign URL: %w", err)
 	}

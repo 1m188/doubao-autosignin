@@ -3,7 +3,7 @@
 面向服务器 / 命令行环境的豆包每日签到工具：扫码登录获取长期登录凭据 `sid_guard`，每天自动完成签到、回查签到结果与额度，并通过钉钉机器人发送通知。
 
 - **纯 Go 单二进制**：内嵌官方 `bdms-sdk`，在本地通过 [goja](https://github.com/dop251/goja) 执行生成 `a_bogus`，无需安装 Node.js 或启动浏览器。
-- **服务器可用的扫码登录**：`login` 直接在终端打印官方二维码（并保存 PNG 到 `logs/login-qr.png` 作为备用）；用手机豆包 App 扫码并确认后，服务器端自动收到登录结果并把 `sid_guard` 等凭据原子写入 YAML 配置。
+- **服务器可用的扫码登录**：`login` 把官方二维码保存到 `logs/login-qr.png`（可选 `-terminal-qr` 在终端显示）；用手机豆包 App 扫码并确认后，服务器端自动收到登录结果并把 `sid_guard` 等凭据原子写入 YAML 配置。
 - **只保存长期凭据**：配置文件中只保存 `sid_guard`（以及辅助 Cookie、设备参数）；`sessionid` 等短期会话 Cookie 不落盘，每次运行时通过 `token/beat/web` 用 `sid_guard` 换取到内存中使用。
 - **幂等签到**：先查活动详情；如果今日已签到直接跳过；未签到才提交一次领取请求，并回查确认。遇到 `710010702` 不会自动重试，避免重复提交消耗当天资格。
 - **通知信息丰富**：钉钉 Markdown 通知包含签到结果、今日奖励额度、连续 / 累计签到天数、活动累计额度、当前额度余额、最新额度流水、活动额度有效期、登录凭据有效期和 LogID（可用时）。
@@ -60,24 +60,27 @@ cp configs/account.example.yaml configs/alice.yaml
 ./bin/doubao-autosignin login -c configs/alice.yaml
 ```
 
-程序会直接在终端打印二维码，并等待扫码：
+程序默认会把官方二维码保存到 `logs/login-qr.png` 并等待扫码：
 
 ```text
-请使用手机豆包 App 扫描下方二维码并确认登录：
-<终端二维码>
-二维码图片（终端无法扫码时使用，登录结束后自动删除）: /path/to/logs/login-qr.png
+请使用手机豆包 App 扫描二维码并确认登录。
+二维码图片: /path/to/logs/login-qr.png（登录结束后自动删除）
 二维码有效期至: 2026-01-02 03:06:00（过期会自动刷新）
+提示: 请在登录进程运行期间用 scp 等方式下载二维码图片到本地；若终端支持，可加 -terminal-qr 直接在终端显示。
 等待扫码确认登录中...
 ```
 
-直接使用手机豆包 App 扫描终端里的二维码并确认登录。如果当前终端无法正常显示二维码，可以在 `login` 进程运行期间把服务器上的 `logs/login-qr.png` 下载到本地打开扫码（例如使用 `scp`）。确认后，服务器上的 `login` 进程会自动获取登录凭据并写入 `configs/alice.yaml`。
+在 `login` 进程运行期间把服务器上的 `logs/login-qr.png` 下载到本地打开（例如使用 `scp`），用手机豆包 App 扫码并确认登录。确认后，服务器上的 `login` 进程会自动获取登录凭据并写入 `configs/alice.yaml`。
+
+如果终端字体和行高适合，也可以加 `-terminal-qr` 直接在终端渲染二维码；部分终端环境下终端二维码可能无法被识别，因此默认只输出 PNG 图片。
 
 > 当前 `login` 仅支持扫码登录，不提供账号密码或手机短信验证码登录。
 
 常用参数：
 
 - `-c <文件>`：登录成功后把凭据写入/更新到指定 YAML 文件（保留已有注释和 `notify` 配置）。不指定时只在终端打印凭据，不落盘。
-- `-timeout 10m`：等待登录的最长时间（默认 10 分钟）；二维码约 60 秒过期，程序会自动重新获取并刷新终端二维码和图片。
+- `-timeout 10m`：等待登录的最长时间（默认 10 分钟）；二维码约 60 秒过期，程序会自动重新获取并刷新二维码图片。
+- `-terminal-qr`：在终端额外渲染二维码（实验性、默认关闭）。
 
 `login` 成功后，配置文件中会写入：
 
@@ -203,7 +206,7 @@ Windows 任务计划程序：新建基本任务，每天固定时间启动程序
 
 ## 工作方式与注意事项
 
-- **登录**：`get_qrcode` 获取二维码 token 和官方 PNG 二维码（终端使用 ANSI 半块字符渲染，同时保存 `logs/login-qr.png`）；`check_qrconnect`（带 `x-tt-passport-csrf-token` 头）轮询状态 `new → scanned → confirmed`；确认后跟随 `redirect_url` 收集 Cookie（含 `sid_guard`），并调用 `passport/account/info/v2` 验证登录态。二维码过期会自动刷新，被拒绝或取消会直接退出。
+- **登录**：`get_qrcode` 获取二维码 token 和官方 PNG 二维码（默认保存 `logs/login-qr.png`，可选 `-terminal-qr` 在终端渲染）；`check_qrconnect`（带 `x-tt-passport-csrf-token` 头和 `a_bogus` 签名）轮询状态 `new → scanned → confirmed`；确认后跟随 `redirect_url` 收集 Cookie（含 `sid_guard`），并调用 `passport/account/info/v2` 验证登录态。二维码过期会自动刷新，遇到临时限流会等待后重试，被拒绝或取消会直接退出。
 - **请求签名**：`/alice` 接口的 URL 会追加桌面端完整公共查询参数和随机 `msToken`，再由内嵌 `bdms-sdk` 生成 `a_bogus`；请求携带 `Agw-Js-Conv: str` 和桌面端 User-Agent。
 - **短期会话不落盘**：`sessionid` 等由心跳接口返回的 Cookie 只存在于当次运行的内存中；程序不会把短期 Cookie 写回配置。
 - **凭据失效**：`sid_guard` 自身不会续期；到期或被服务端注销后需要重新执行 `login`。心跳错误、HTTP 401、`x-tt-agw-login: 0` 或业务码 `710012001` 都会被识别为凭据失效并返回退出码 `2`。

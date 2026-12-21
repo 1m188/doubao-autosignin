@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -224,7 +225,8 @@ func isDarkColor(c color.Color) bool {
 }
 
 func renderQRMatrix(matrix [][]bool) string {
-	const quiet = 4
+	// Two modules of quiet zone keep the code compact enough for SSH terminals.
+	const quiet = 2
 	m := len(matrix)
 	width := m + quiet*2
 	height := width
@@ -242,20 +244,29 @@ func renderQRMatrix(matrix [][]bool) string {
 
 	var b strings.Builder
 	for y := 0; y < height; y += 2 {
-		b.WriteString("\x1b[30;47m")
+		lastFg, lastBg := -1, -1
 		for x := 0; x < width; x++ {
-			top := darkAt(x, y)
-			bottom := darkAt(x, y+1)
-			switch {
-			case top && bottom:
-				b.WriteRune('█')
-			case top:
-				b.WriteRune('▀')
-			case bottom:
-				b.WriteRune('▄')
-			default:
-				b.WriteByte(' ')
+			// Render each cell as an upper half block whose foreground is the
+			// top module and whose background is the bottom module. Using the
+			// cell background for the lower module avoids gaps caused by the
+			// terminal's line-height.
+			fg := 37 // white top module
+			if darkAt(x, y) {
+				fg = 30 // black top module
 			}
+			bg := 47 // white bottom module
+			if darkAt(x, y+1) {
+				bg = 40 // black bottom module
+			}
+			if fg != lastFg || bg != lastBg {
+				b.WriteString("\x1b[")
+				b.WriteString(strconv.Itoa(fg))
+				b.WriteByte(';')
+				b.WriteString(strconv.Itoa(bg))
+				b.WriteByte('m')
+				lastFg, lastBg = fg, bg
+			}
+			b.WriteRune('▀')
 		}
 		b.WriteString("\x1b[0m\n")
 	}

@@ -76,7 +76,7 @@ func TestRenderTerminalQR(t *testing.T) {
 	}
 	plain := regexp.MustCompile(`\x1b\[[0-9;]*m`).ReplaceAllString(out, "")
 	lines := strings.Split(strings.TrimSuffix(plain, "\n"), "\n")
-	wantWidth := 29 + 8 // quiet zone included in renderer
+	wantWidth := 29 + 4 // quiet zone included in renderer
 	if len(lines) == 0 {
 		t.Fatal("empty terminal QR output")
 	}
@@ -85,7 +85,7 @@ func TestRenderTerminalQR(t *testing.T) {
 			t.Fatalf("line %d width = %d, want %d", i, len([]rune(line)), wantWidth)
 		}
 	}
-	if !strings.Contains(out, "\x1b[30;47m") || !strings.Contains(out, "█") {
+	if !strings.Contains(out, "\x1b[") || !strings.Contains(out, "▀") {
 		t.Fatalf("unexpected ANSI QR output: %q", out)
 	}
 }

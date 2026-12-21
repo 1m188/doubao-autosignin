@@ -90,6 +90,7 @@ func cmdLogin(ctx context.Context, log *logger.Logger, args []string) int {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	cfgPath := fs.String("c", "", "可选：将登录获得的凭据写入/更新到指定 YAML 配置文件")
 	timeout := fs.Duration("timeout", 10*time.Minute, "等待扫码确认的最长时间（二维码过期会自动刷新）")
+	terminalQR := fs.Bool("terminal-qr", false, "在终端渲染二维码（部分终端字体/行高可能导致无法扫描；默认只保存 logs/login-qr.png）")
 	if err := fs.Parse(args); err != nil {
 		return exitError
 	}
@@ -99,14 +100,21 @@ func cmdLogin(ctx context.Context, log *logger.Logger, args []string) int {
 	log.Info("开始执行 login (config=%q)", *cfgPath)
 	qrImagePath := filepath.Join("logs", "login-qr.png")
 	defer func() { _ = os.Remove(qrImagePath) }()
-	lc, err := doubao.NewLoginClient()
+	var loginSigner doubao.LoginSigner
+	if sg, sgErr := signer.New(); sgErr == nil {
+		loginSigner = sg
+	} else {
+		log.Warn("初始化登录签名器失败，将使用未签名请求: %v", sgErr)
+	}
+	lc, err := doubao.NewLoginClient(loginSigner)
 	if err != nil {
 		log.Error("初始化登录客户端失败: %v", err)
 		fmt.Fprintf(os.Stderr, "初始化登录客户端失败: %v\n", err)
 		return exitError
 	}
 
-	pollInterval := 1500 * time.Millisecond
+	pollInterval := 2500 * time.Millisecond
+	rateLimitBackoff := 5 * time.Second
 	for {
 		if err := ctx.Err(); err != nil {
 			log.Error("登录等待被取消或超时: %v", err)
@@ -125,24 +133,30 @@ func cmdLogin(ctx context.Context, log *logger.Logger, args []string) int {
 			return exitError
 		}
 		log.Info("已获取登录二维码 (token_len=%d, expires_at=%s)", len(start.Token), start.ExpireAt.Local().Format("2006-01-02 15:04:05"))
-		fmt.Println("请使用手机豆包 App 扫描下方二维码并确认登录：")
-		if qrText, qrErr := doubao.RenderTerminalQR(start.QRCodeDataURI); qrErr == nil {
-			fmt.Print(qrText)
-		} else {
-			log.Warn("终端渲染二维码失败: %v", qrErr)
-			fmt.Fprintf(os.Stderr, "终端渲染二维码失败: %v\n", qrErr)
+		if *terminalQR {
+			fmt.Println("请使用手机豆包 App 扫描下方二维码并确认登录：")
+			if qrText, qrErr := doubao.RenderTerminalQR(start.QRCodeDataURI); qrErr == nil {
+				fmt.Print(qrText)
+			} else {
+				log.Warn("终端渲染二维码失败: %v", qrErr)
+				fmt.Fprintf(os.Stderr, "终端渲染二维码失败: %v\n", qrErr)
+			}
 		}
 		if savedPath, saveErr := doubao.SaveQRCodeImage(start.QRCodeDataURI, qrImagePath); saveErr == nil {
-			fmt.Printf("二维码图片（终端无法扫码时使用，登录结束后自动删除）: %s\n", savedPath)
+			fmt.Printf("请使用手机豆包 App 扫描二维码并确认登录。\n二维码图片: %s（登录结束后自动删除）\n", savedPath)
 		} else {
 			log.Warn("保存二维码图片失败: %v", saveErr)
 			fmt.Fprintf(os.Stderr, "保存二维码图片失败: %v\n", saveErr)
 		}
 		fmt.Printf("二维码有效期至: %s（过期会自动刷新）\n", start.ExpireAt.Local().Format("2006-01-02 15:04:05"))
+		if !*terminalQR {
+			fmt.Println("提示: 请在登录进程运行期间用 scp 等方式下载二维码图片到本地；若终端支持，可加 -terminal-qr 直接在终端显示。")
+		}
 		fmt.Println("等待扫码确认登录中...")
 
 		var poll *doubao.QRPollResult
 		lastStatus := ""
+		rateLimited := false
 		for {
 			if err := ctx.Err(); err != nil {
 				log.Error("登录等待被取消或超时: %v", err)
@@ -156,34 +170,66 @@ func cmdLogin(ctx context.Context, log *logger.Logger, args []string) int {
 					fmt.Fprintf(os.Stderr, "登录等待已取消或超时: %v\n", ctx.Err())
 					return exitError
 				}
-				log.Warn("轮询二维码状态失败，稍后重试: %v", err)
-			} else {
-				if p.Status != lastStatus {
-					switch p.Status {
-					case "waiting":
-						fmt.Println("等待扫码...")
-					case "scanned":
-						fmt.Println("已扫码，请在手机上确认登录...")
-					case "confirmed":
-						fmt.Println("已确认登录，正在获取凭据...")
-					case "expired":
-						fmt.Println("二维码已过期，正在刷新...")
-					case "refused":
-						fmt.Println("本次登录已取消或被拒绝。")
+				if errors.Is(err, doubao.ErrQRRateLimited) {
+					if !rateLimited {
+						rateLimited = true
+						log.Warn("查询扫码状态被临时限流，稍后自动重试: %v", err)
+						fmt.Println("扫码确认处理中，状态查询被临时限流，稍后自动重试...")
 					}
-					lastStatus = p.Status
+					if !sleepContext(ctx, rateLimitBackoff) {
+						log.Error("登录等待被取消或超时: %v", ctx.Err())
+						fmt.Fprintf(os.Stderr, "登录等待已取消或超时: %v\n", ctx.Err())
+						return exitError
+					}
+					if !time.Now().Before(start.ExpireAt) {
+						fmt.Println("二维码已过期，正在刷新...")
+						break
+					}
+					continue
 				}
-				if p.Status == "confirmed" {
-					poll = p
-					break
-				}
-				if p.Status == "refused" {
-					log.Error("登录被拒绝或取消")
-					fmt.Fprintln(os.Stderr, "登录已被拒绝或取消，请重新执行 login")
+				var apiErr *doubao.QRAPIError
+				if errors.As(err, &apiErr) {
+					log.Error("查询扫码状态失败: %v", err)
+					fmt.Fprintf(os.Stderr, "查询扫码状态失败: %v\n", err)
 					return exitError
 				}
-				if p.Status == "expired" {
-					break
+				log.Warn("轮询二维码状态失败，稍后重试: %v", err)
+			} else {
+				if rateLimited {
+					rateLimited = false
+					log.Info("扫码状态查询已恢复")
+				}
+				if p.Status == "busy" {
+					// 2156/2157: transient "服务繁忙" right after confirmation.
+				} else {
+					if p.Status != lastStatus {
+						log.Info("扫码状态变更: %s (raw=%s)", p.Status, p.RawStatus)
+						switch p.Status {
+						case "waiting":
+							fmt.Println("等待扫码...")
+						case "scanned":
+							fmt.Println("已扫码，请在手机上确认登录...")
+						case "confirmed":
+							fmt.Println("已确认登录，正在获取凭据...")
+						case "expired":
+							fmt.Println("二维码已过期，正在刷新...")
+						case "refused":
+							fmt.Println("本次登录已取消或被拒绝。")
+						}
+						lastStatus = p.Status
+					}
+					if p.Status == "confirmed" {
+						poll = p
+						break
+					}
+					if p.Status == "refused" {
+						log.Error("登录被拒绝或取消")
+						fmt.Fprintln(os.Stderr, "登录已被拒绝或取消，请重新执行 login")
+						return exitError
+					}
+					if p.Status == "expired" {
+						break
+					}
 				}
 			}
 			if !time.Now().Before(start.ExpireAt) {

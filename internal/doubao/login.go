@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,13 +19,39 @@ import (
 	"doubao-autosignin/internal/config"
 )
 
-const loginNextURL = "https://www.doubao.com/chat/"
+const (
+	// The official web login page (www.doubao.com) uses aid=497858 with device_platform=web.
+	// Mixing aid=582478 (desktop) with device_platform=web makes confirmation fail.
+	loginWebAid  = "497858"
+	loginNextURL = "https://www.doubao.com"
+)
+
+// LoginSigner signs passport request URLs (a_bogus) before they are sent.
+type LoginSigner interface {
+	SignRequest(method, rawURL, cookieString string) (string, error)
+}
+
+// ErrQRRateLimited means check_qrconnect is temporarily throttled (error_code=7).
+var ErrQRRateLimited = errors.New("qr login temporarily rate limited")
+
+// QRAPIError is a non-retryable business error from check_qrconnect.
+type QRAPIError struct {
+	Code        int
+	Description string
+}
+
+func (e *QRAPIError) Error() string {
+	return fmt.Sprintf("check_qrconnect failed: error_code=%d description=%s", e.Code, e.Description)
+}
 
 // LoginClient bundles the HTTP client, cookie jar and Set-Cookie recorder for QR login.
 type LoginClient struct {
 	HTTP     *http.Client
 	Jar      http.CookieJar
 	Recorder *cookieRecorder
+
+	signer  LoginSigner
+	msToken string
 
 	// Optional overrides for tests; empty means the production constants.
 	baseURL         string
@@ -71,7 +100,8 @@ func (r *cookieRecorder) cookie(name string) *http.Cookie {
 }
 
 // NewLoginClient creates an isolated cookie-jar HTTP client for one QR login attempt.
-func NewLoginClient() (*LoginClient, error) {
+// An optional signer can be supplied to append a_bogus to passport polling requests.
+func NewLoginClient(signers ...LoginSigner) (*LoginClient, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
@@ -82,7 +112,45 @@ func NewLoginClient() (*LoginClient, error) {
 		Jar:       jar,
 		Transport: rec,
 	}
-	return &LoginClient{HTTP: hc, Jar: jar, Recorder: rec}, nil
+	lc := &LoginClient{HTTP: hc, Jar: jar, Recorder: rec}
+	if len(signers) > 0 {
+		lc.signer = signers[0]
+	}
+	return lc, nil
+}
+
+func (lc *LoginClient) ensureMsToken() {
+	if lc.msToken != "" || lc.Jar == nil {
+		return
+	}
+	lc.msToken = newMsToken()
+	for _, rawURL := range []string{lc.accountsBase() + "/", lc.base() + "/"} {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			continue
+		}
+		lc.Jar.SetCookies(u, []*http.Cookie{{
+			Name:  "msToken",
+			Value: lc.msToken,
+			Path:  "/",
+		}})
+	}
+}
+
+func (lc *LoginClient) cookieHeaderFor(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || lc.Jar == nil {
+		return ""
+	}
+	cookies := lc.Jar.Cookies(u)
+	sort.Slice(cookies, func(i, j int) bool { return cookies[i].Name < cookies[j].Name })
+	parts := make([]string, 0, len(cookies))
+	for _, ck := range cookies {
+		if ck.Name != "" && ck.Value != "" {
+			parts = append(parts, ck.Name+"="+ck.Value)
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 func loginHeaders(req *http.Request) {
@@ -93,20 +161,24 @@ func loginHeaders(req *http.Request) {
 	req.Header.Set("Origin", BaseURL)
 }
 
-func loginCommonParams(next string) url.Values {
+func (lc *LoginClient) loginParams() url.Values {
 	v := url.Values{}
-	v.Set("aid", Aid)
-	v.Set("app_name", "doubao")
-	v.Set("device_platform", "web")
-	v.Set("account_sdk_source", "web")
+	v.Set("aid", loginWebAid)
 	v.Set("language", "zh")
-	v.Set("sdk_version", "2.2.11-doubao.0")
+	v.Set("next", loginNextURL)
+	v.Set("is_from_ttaccountsdk", "1")
 	v.Set("passport_jssdk_version", "4.4.6")
 	v.Set("passport_jssdk_type", "normal")
-	v.Set("next", next)
-	v.Set("need_logo", "false")
-	v.Set("is_new_login", "1")
-	v.Set("need_short_url", "false")
+	v.Set("account_app_language", "zh-CN")
+	v.Set("multi_login", "1")
+	v.Set("account_sdk_source", "web")
+	v.Set("device_platform", "web")
+	v.Set("os_type", "1")
+	v.Set("terminal_type", "2")
+	v.Set("ts", strconv.FormatInt(time.Now().Unix(), 10))
+	if lc.msToken != "" {
+		v.Set("msToken", lc.msToken)
+	}
 	return v
 }
 
@@ -125,6 +197,7 @@ type qrCodeResponse struct {
 		Description    string `json:"description"`
 		Token          string `json:"token"`
 		QRCode         string `json:"qrcode"`
+		Base64Image    string `json:"base64_image"`
 		QRCodeIndexURL string `json:"qrcode_index_url"`
 		ExpireTime     int64  `json:"expire_time"`
 	} `json:"data"`
@@ -145,8 +218,10 @@ func getCookieFromJar(jar http.CookieJar, rawURL, name string) string {
 
 // StartQRLogin initiates a passport QR login session and returns the URL/token.
 func (lc *LoginClient) StartQRLogin(ctx context.Context) (*QRLoginStart, error) {
-	// Warm up the main site so ttwid/other base cookies can be collected.
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, lc.base()+"/", nil); err == nil {
+	lc.ensureMsToken()
+	// Warm up the main site like a real browser so ttwid/odin_tt and other
+	// device cookies are bound to this session before requesting a QR code.
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, lc.base()+"/chat/", nil); err == nil {
 		loginHeaders(req)
 		if resp, err := lc.HTTP.Do(req); err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512<<10))
@@ -154,7 +229,7 @@ func (lc *LoginClient) StartQRLogin(ctx context.Context) (*QRLoginStart, error) 
 		}
 	}
 
-	endpoint := lc.accountsBase() + "/passport/web/get_qrcode/?" + loginCommonParams(loginNextURL).Encode()
+	endpoint := lc.accountsBase() + "/passport/web/get_qrcode/?" + lc.loginParams().Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build get_qrcode request: %w", err)
@@ -179,9 +254,13 @@ func (lc *LoginClient) StartQRLogin(ctx context.Context) (*QRLoginStart, error) 
 	if parsed.Data.ErrorCode != 0 || parsed.Data.Token == "" {
 		return nil, fmt.Errorf("get_qrcode failed: error_code=%d description=%s", parsed.Data.ErrorCode, parsed.Data.Description)
 	}
-	expireAt := time.Now().Add(4 * time.Minute)
+	expireAt := time.Now().Add(60 * time.Second)
 	if parsed.Data.ExpireTime > 0 {
 		expireAt = time.Unix(parsed.Data.ExpireTime, 0)
+	}
+	qrData := parsed.Data.QRCode
+	if qrData == "" {
+		qrData = parsed.Data.Base64Image
 	}
 	csrf := getCookieFromJar(lc.Jar, lc.accountsBase()+"/", "passport_csrf_token")
 	if csrf == "" {
@@ -190,7 +269,7 @@ func (lc *LoginClient) StartQRLogin(ctx context.Context) (*QRLoginStart, error) 
 	return &QRLoginStart{
 		Token:          parsed.Data.Token,
 		QRCodeIndexURL: parsed.Data.QRCodeIndexURL,
-		QRCodeDataURI:  parsed.Data.QRCode,
+		QRCodeDataURI:  qrData,
 		ExpireAt:       expireAt,
 		CSRFToken:      csrf,
 	}, nil
@@ -231,17 +310,15 @@ func rawStatusString(raw json.RawMessage) string {
 
 func mapQRStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "new", "waiting":
+	case "new", "waiting", "0", "1":
 		return "waiting"
-	// Numeric values follow the older passport protocol: 1=scanned,
-	// 2=expired, 3=confirmed. Current Doubao responses use the strings above.
-	case "scanned", "scanning", "1":
+	case "scanned", "scanning", "2", "5":
 		return "scanned"
-	case "confirmed", "success", "3":
+	case "confirmed", "success", "3", "6":
 		return "confirmed"
-	case "expired", "2", "4":
+	case "expired", "expire", "timeout", "4", "7":
 		return "expired"
-	case "refused", "canceled", "cancelled", "rejected", "5":
+	case "refused", "canceled", "cancelled", "rejected", "8":
 		return "refused"
 	default:
 		return "waiting"
@@ -255,13 +332,21 @@ func isExpiredDescription(desc string) bool {
 
 // PollQRLogin polls check_qrconnect once.
 func (lc *LoginClient) PollQRLogin(ctx context.Context, token string) (*QRPollResult, error) {
+	lc.ensureMsToken()
 	csrf := getCookieFromJar(lc.Jar, lc.accountsBase()+"/", "passport_csrf_token")
 	if csrf == "" {
 		csrf = getCookieFromJar(lc.Jar, lc.base()+"/", "passport_csrf_token")
 	}
-	params := loginCommonParams(loginNextURL)
+	params := lc.loginParams()
 	params.Set("token", token)
 	endpoint := lc.accountsBase() + "/passport/web/check_qrconnect/?" + params.Encode()
+	if lc.signer != nil {
+		signed, err := lc.signer.SignRequest(http.MethodGet, endpoint, lc.cookieHeaderFor(lc.accountsBase()+"/"))
+		if err != nil {
+			return nil, fmt.Errorf("sign check_qrconnect request: %w", err)
+		}
+		endpoint = signed
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build check_qrconnect request: %w", err)
@@ -286,15 +371,30 @@ func (lc *LoginClient) PollQRLogin(ctx context.Context, token string) (*QRPollRe
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, fmt.Errorf("check_qrconnect returned invalid JSON: %w", err)
 	}
-	if parsed.Data.ErrorCode != 0 {
-		if isExpiredDescription(parsed.Data.Description) {
+	errorCode := parsed.Data.ErrorCode
+	description := parsed.Data.Description
+	if errorCode != 0 || strings.Contains(description, "访问太频繁") || strings.Contains(description, "操作频繁") {
+		switch {
+		case errorCode == 7 || strings.Contains(description, "访问太频繁") || strings.Contains(description, "操作频繁"):
+			return nil, fmt.Errorf("%w: error_code=%d description=%s", ErrQRRateLimited, errorCode, description)
+		case errorCode == 2 || errorCode == 4 || isExpiredDescription(description):
 			return &QRPollResult{
 				Status:      "expired",
-				ErrorCode:   parsed.Data.ErrorCode,
-				Description: parsed.Data.Description,
+				ErrorCode:   errorCode,
+				Description: description,
 			}, nil
+		case errorCode == 2156 || errorCode == 2157:
+			// Transient "服务繁忙" after confirmation on some accounts; keep polling.
+			return &QRPollResult{
+				Status:      "busy",
+				ErrorCode:   errorCode,
+				Description: description,
+			}, nil
+		case errorCode == 2046:
+			return nil, &QRAPIError{Code: errorCode, Description: "需要二次验证（滑块/短信/人脸等），当前 CLI 不支持"}
+		default:
+			return nil, &QRAPIError{Code: errorCode, Description: description}
 		}
-		return nil, fmt.Errorf("check_qrconnect failed: error_code=%d description=%s", parsed.Data.ErrorCode, parsed.Data.Description)
 	}
 	rawStatus := rawStatusString(parsed.Data.Status)
 	status := mapQRStatus(rawStatus)
@@ -305,8 +405,8 @@ func (lc *LoginClient) PollQRLogin(ctx context.Context, token string) (*QRPollRe
 		RawStatus:   rawStatus,
 		Status:      status,
 		RedirectURL: parsed.Data.RedirectURL,
-		ErrorCode:   parsed.Data.ErrorCode,
-		Description: parsed.Data.Description,
+		ErrorCode:   errorCode,
+		Description: description,
 	}, nil
 }
 
@@ -353,7 +453,7 @@ func (lc *LoginClient) CompleteQRLogin(ctx context.Context, poll *QRPollResult) 
 		_ = resp.Body.Close()
 	}
 	// Visit the main site to let the session settle and collect any final cookies.
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, lc.base()+"/", nil); err == nil {
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, lc.base()+"/chat/", nil); err == nil {
 		loginHeaders(req)
 		if resp, err := lc.HTTP.Do(req); err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
@@ -375,29 +475,44 @@ func (lc *LoginClient) CompleteQRLogin(ctx context.Context, poll *QRPollResult) 
 		return nil, fmt.Errorf("login completed but sid_guard cookie was not issued")
 	}
 
-	// Verify the login by requesting account info.
+	// Verify the login by requesting account info. Official web aid first,
+	// then fall back to the desktop aid used by the campaign APIs.
+	csrf := cookies["passport_csrf_token"]
 	userID := ""
-	infoURL := lc.accountsBase() + "/passport/account/info/v2/?aid=" + Aid + "&device_platform=web&account_sdk_source=web&sdk_version=2.2.11-doubao.0&language=zh"
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, infoURL, nil); err == nil {
+	for _, infoAid := range []string{loginWebAid, Aid} {
+		infoURL := lc.accountsBase() + "/passport/account/info/v2/?aid=" + infoAid + "&real_aid=" + infoAid + "&device_platform=web&account_sdk_source=web&sdk_version=2.2.11-doubao.0&language=zh"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, infoURL, nil)
+		if err != nil {
+			continue
+		}
 		loginHeaders(req)
-		if resp, err := lc.HTTP.Do(req); err == nil {
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			_ = resp.Body.Close()
-			var info struct {
-				Message string `json:"message"`
-				Data    struct {
-					UserID     FlexString `json:"user_id"`
-					UserIDStr  string     `json:"user_id_str"`
-					ScreenName string     `json:"screen_name"`
-				} `json:"data"`
-			}
-			if json.Unmarshal(raw, &info) == nil {
-				if info.Data.UserIDStr != "" {
-					userID = info.Data.UserIDStr
-				} else {
-					userID = strings.TrimSpace(string(info.Data.UserID))
-				}
-			}
+		if csrf != "" {
+			req.Header.Set("x-tt-passport-csrf-token", csrf)
+		}
+		resp, err := lc.HTTP.Do(req)
+		if err != nil {
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		var info struct {
+			Message string `json:"message"`
+			Data    struct {
+				UserID     FlexString `json:"user_id"`
+				UserIDStr  string     `json:"user_id_str"`
+				ScreenName string     `json:"screen_name"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(raw, &info) != nil {
+			continue
+		}
+		if info.Data.UserIDStr != "" {
+			userID = info.Data.UserIDStr
+		} else {
+			userID = strings.TrimSpace(string(info.Data.UserID))
+		}
+		if userID != "" {
+			break
 		}
 	}
 
