@@ -179,7 +179,7 @@ func atomicWriteFile(path string, data []byte) error {
 		return fmt.Errorf("create directory %q: %w", dir, err)
 	}
 
-	tmp, err := os.CreateTemp(dir, ".doubao-signin-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".doubao-autosignin-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file in %q: %w", dir, err)
 	}

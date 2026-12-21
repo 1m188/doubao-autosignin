@@ -1,9 +1,9 @@
-# 豆包自动签到工具（doubao-signin）
+# 豆包自动签到工具（doubao-autosignin）
 
 面向服务器 / 命令行环境的豆包每日签到工具：扫码登录获取长期登录凭据 `sid_guard`，每天自动完成签到、回查签到结果与额度，并通过钉钉机器人发送通知。
 
 - **纯 Go 单二进制**：内嵌官方 `bdms-sdk`，在本地通过 [goja](https://github.com/dop251/goja) 执行生成 `a_bogus`，无需安装 Node.js 或启动浏览器。
-- **服务器可用的扫码登录**：`login` 打印登录链接；在本地浏览器打开链接，用豆包 App 扫码并确认后，服务器端自动收到登录结果并把 `sid_guard` 等凭据原子写入 YAML 配置。
+- **服务器可用的扫码登录**：`login` 直接在终端打印官方二维码（并保存 PNG 到 `logs/login-qr.png` 作为备用）；用手机豆包 App 扫码并确认后，服务器端自动收到登录结果并把 `sid_guard` 等凭据原子写入 YAML 配置。
 - **只保存长期凭据**：配置文件中只保存 `sid_guard`（以及辅助 Cookie、设备参数）；`sessionid` 等短期会话 Cookie 不落盘，每次运行时通过 `token/beat/web` 用 `sid_guard` 换取到内存中使用。
 - **幂等签到**：先查活动详情；如果今日已签到直接跳过；未签到才提交一次领取请求，并回查确认。遇到 `710010702` 不会自动重试，避免重复提交消耗当天资格。
 - **通知信息丰富**：钉钉 Markdown 通知包含签到结果、今日奖励额度、连续 / 累计签到天数、活动累计额度、当前额度余额、最新额度流水、活动额度有效期、登录凭据有效期和 LogID（可用时）。
@@ -13,22 +13,27 @@
 
 ## 构建
 
-需要 **Go 1.26+**（内嵌 JS 引擎 goja 的最低版本要求）。
+需要 **Go 1.26+**（内嵌 JS 引擎 goja 的最低版本要求）。构建产物统一输出到 `bin/` 目录。
+
+Linux / macOS：
 
 ```bash
-go build -o doubao-signin ./cmd/doubao-signin
+mkdir -p bin
+go build -o bin/doubao-autosignin ./cmd/doubao-autosignin
 ```
 
-Windows：
+Windows（PowerShell）：
 
 ```powershell
-go build -o doubao-signin.exe ./cmd/doubao-signin
+New-Item -ItemType Directory -Force bin | Out-Null
+go build -o bin\doubao-autosignin.exe ./cmd/doubao-autosignin
 ```
 
 交叉编译 Linux 示例：
 
 ```bash
-GOOS=linux GOARCH=amd64 go build -o doubao-signin-linux-amd64 ./cmd/doubao-signin
+mkdir -p bin
+GOOS=linux GOARCH=amd64 go build -o bin/doubao-autosignin-linux-amd64 ./cmd/doubao-autosignin
 ```
 
 运行测试：
@@ -52,24 +57,27 @@ cp configs/account.example.yaml configs/alice.yaml
 ### 2. 扫码登录获取凭据
 
 ```bash
-./doubao-signin login -c configs/alice.yaml
+./bin/doubao-autosignin login -c configs/alice.yaml
 ```
 
-程序会打印一个登录链接，并等待扫码：
+程序会直接在终端打印二维码，并等待扫码：
 
 ```text
-请在本地浏览器打开以下链接，用豆包 App 扫码并确认登录：
-  登录链接: https://www.doubao.com/flow-account/scan-login?...
-  有效期至: 2026-01-02 03:06:00（过期会自动刷新）
-等待登录确认中...
+请使用手机豆包 App 扫描下方二维码并确认登录：
+<终端二维码>
+二维码图片（终端无法扫码时使用，登录结束后自动删除）: /path/to/logs/login-qr.png
+二维码有效期至: 2026-01-02 03:06:00（过期会自动刷新）
+等待扫码确认登录中...
 ```
 
-用本地浏览器（例如自己电脑上的 Chrome）打开链接，页面会显示二维码；用手机豆包 App 扫码并确认登录后，服务器上的 `login` 进程会自动拿到登录凭据并写入 `configs/alice.yaml`。
+直接使用手机豆包 App 扫描终端里的二维码并确认登录。如果当前终端无法正常显示二维码，可以在 `login` 进程运行期间把服务器上的 `logs/login-qr.png` 下载到本地打开扫码（例如使用 `scp`）。确认后，服务器上的 `login` 进程会自动获取登录凭据并写入 `configs/alice.yaml`。
+
+> 当前 `login` 仅支持扫码登录，不提供账号密码或手机短信验证码登录。
 
 常用参数：
 
 - `-c <文件>`：登录成功后把凭据写入/更新到指定 YAML 文件（保留已有注释和 `notify` 配置）。不指定时只在终端打印凭据，不落盘。
-- `-timeout 10m`：等待登录的最长时间（默认 10 分钟）；二维码约 60 秒过期，程序会自动重新获取并打印新链接。
+- `-timeout 10m`：等待登录的最长时间（默认 10 分钟）；二维码约 60 秒过期，程序会自动重新获取并刷新终端二维码和图片。
 
 `login` 成功后，配置文件中会写入：
 
@@ -81,8 +89,8 @@ cp configs/account.example.yaml configs/alice.yaml
 ### 3. 查看状态（只读）
 
 ```bash
-./doubao-signin status -c configs/alice.yaml
-./doubao-signin status -c configs/
+./bin/doubao-autosignin status -c configs/alice.yaml
+./bin/doubao-autosignin status -c configs/
 ```
 
 输出示例：
@@ -100,10 +108,10 @@ cp configs/account.example.yaml configs/alice.yaml
 
 ```bash
 # 单个账号
-./doubao-signin signin -c configs/alice.yaml
+./bin/doubao-autosignin signin -c configs/alice.yaml
 
 # 整个目录（自动扫描顶层 *.yaml / *.yml，跳过 *.example.yaml、隐藏文件和临时文件）
-./doubao-signin signin -c configs/
+./bin/doubao-autosignin signin -c configs/
 ```
 
 执行流程：
@@ -160,10 +168,10 @@ cp configs/account.example.yaml configs/alice.yaml
 Linux（cron，每天 08:10 执行）：
 
 ```cron
-10 8 * * * cd /opt/doubao-autosignin && ./doubao-signin signin -c configs/ >> logs/cron.out 2>&1
+10 8 * * * cd /opt/doubao-autosignin && ./bin/doubao-autosignin signin -c configs/ >> logs/cron.out 2>&1
 ```
 
-systemd timer 示例（`/etc/systemd/system/doubao-signin.service`）：
+systemd timer 示例（`/etc/systemd/system/doubao-autosignin.service`）：
 
 ```ini
 [Unit]
@@ -174,10 +182,10 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/doubao-autosignin
-ExecStart=/opt/doubao-autosignin/doubao-signin signin -c configs/
+ExecStart=/opt/doubao-autosignin/bin/doubao-autosignin signin -c configs/
 ```
 
-`/etc/systemd/system/doubao-signin.timer`：
+`/etc/systemd/system/doubao-autosignin.timer`：
 
 ```ini
 [Unit]
@@ -195,7 +203,7 @@ Windows 任务计划程序：新建基本任务，每天固定时间启动程序
 
 ## 工作方式与注意事项
 
-- **登录**：`get_qrcode` 获取二维码 token 和 `qrcode_index_url`；`check_qrconnect`（带 `x-tt-passport-csrf-token` 头）轮询状态 `new → scanned → confirmed`；确认后跟随 `redirect_url` 收集 Cookie（含 `sid_guard`），并调用 `passport/account/info/v2` 验证登录态。二维码过期会自动刷新，被拒绝或取消会直接退出。
+- **登录**：`get_qrcode` 获取二维码 token 和官方 PNG 二维码（终端使用 ANSI 半块字符渲染，同时保存 `logs/login-qr.png`）；`check_qrconnect`（带 `x-tt-passport-csrf-token` 头）轮询状态 `new → scanned → confirmed`；确认后跟随 `redirect_url` 收集 Cookie（含 `sid_guard`），并调用 `passport/account/info/v2` 验证登录态。二维码过期会自动刷新，被拒绝或取消会直接退出。
 - **请求签名**：`/alice` 接口的 URL 会追加桌面端完整公共查询参数和随机 `msToken`，再由内嵌 `bdms-sdk` 生成 `a_bogus`；请求携带 `Agw-Js-Conv: str` 和桌面端 User-Agent。
 - **短期会话不落盘**：`sessionid` 等由心跳接口返回的 Cookie 只存在于当次运行的内存中；程序不会把短期 Cookie 写回配置。
 - **凭据失效**：`sid_guard` 自身不会续期；到期或被服务端注销后需要重新执行 `login`。心跳错误、HTTP 401、`x-tt-agw-login: 0` 或业务码 `710012001` 都会被识别为凭据失效并返回退出码 `2`。
@@ -206,7 +214,7 @@ Windows 任务计划程序：新建基本任务，每天固定时间启动程序
 ## 项目结构
 
 ```text
-cmd/doubao-signin/        CLI 入口（login / signin / status）
+cmd/doubao-autosignin/        CLI 入口（login / signin / status）
 internal/config/          YAML 账号配置读取、目录发现、原子更新（保留注释）
 internal/logger/          按日轮转日志 logs/YYYYMMDD.log
 internal/doubao/          豆包 HTTP 客户端、扫码登录、签到、额度查询

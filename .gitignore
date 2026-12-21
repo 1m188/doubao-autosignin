@@ -6,6 +6,6 @@
 # 运行日志与构建产物
 /logs/
 /bin/
-/doubao-signin
+/doubao-autosignin
 *.exe
 *.test

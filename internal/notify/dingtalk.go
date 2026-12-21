@@ -189,7 +189,7 @@ func FormatMarkdown(msg Message) (string, string) {
 		lines = append(lines, "- **LogID**："+msg.LogID)
 	}
 	if msg.Event == EventAuthExpired {
-		lines = append(lines, "- **处理建议**：请重新执行 `doubao-signin login -c <配置文件>` 更新该账号登录凭据。")
+		lines = append(lines, "- **处理建议**：请重新执行 `doubao-autosignin login -c <配置文件>` 更新该账号登录凭据。")
 	}
 	lines = append(lines, "- **时间**："+timeStr)
 	return title, strings.Join(lines, "\n\n")

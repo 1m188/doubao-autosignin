@@ -2,7 +2,7 @@
 # 使用方式：
 #   1. 复制本文件为任意 *.yaml 或 *.yml（例如 configs/alice.yaml）
 #   2. 真实账号配置已被 .gitignore 忽略，不会提交到 Git
-#   3. 推荐执行 `doubao-signin login -c configs/alice.yaml` 自动写入登录凭据
+#   3. 推荐执行 `doubao-autosignin login -c configs/alice.yaml` 自动写入登录凭据
 #   4. `signin -c configs/` 会遍历目录内所有账号配置
 
 # 可选：账号备注名，用于终端日志和钉钉通知标题；留空时默认取文件名

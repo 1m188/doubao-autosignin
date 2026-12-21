@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -66,7 +67,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, `豆包自动签到工具（纯 Go 单二进制，无 Node/浏览器依赖）
 
 用法:
-  doubao-signin <command> [flags]
+  doubao-autosignin <command> [flags]
 
 子命令:
   login    通过二维码登录获取长期凭据 sid_guard，可写入/更新 YAML 配置
@@ -79,10 +80,10 @@ func printUsage() {
   2  存在账号登录凭据已失效，需要重新执行 login
 
 示例:
-  doubao-signin login -c configs/alice.yaml
-  doubao-signin signin -c configs/alice.yaml
-  doubao-signin signin -c configs/
-  doubao-signin status -c configs/alice.yaml`)
+  doubao-autosignin login -c configs/alice.yaml
+  doubao-autosignin signin -c configs/alice.yaml
+  doubao-autosignin signin -c configs/
+  doubao-autosignin status -c configs/alice.yaml`)
 }
 
 func cmdLogin(ctx context.Context, log *logger.Logger, args []string) int {
@@ -96,6 +97,8 @@ func cmdLogin(ctx context.Context, log *logger.Logger, args []string) int {
 	defer cancel()
 
 	log.Info("开始执行 login (config=%q)", *cfgPath)
+	qrImagePath := filepath.Join("logs", "login-qr.png")
+	defer func() { _ = os.Remove(qrImagePath) }()
 	lc, err := doubao.NewLoginClient()
 	if err != nil {
 		log.Error("初始化登录客户端失败: %v", err)
@@ -122,10 +125,21 @@ func cmdLogin(ctx context.Context, log *logger.Logger, args []string) int {
 			return exitError
 		}
 		log.Info("已获取登录二维码 (token_len=%d, expires_at=%s)", len(start.Token), start.ExpireAt.Local().Format("2006-01-02 15:04:05"))
-		fmt.Println("请在本地浏览器打开以下链接，用豆包 App 扫码并确认登录：")
-		fmt.Printf("  登录链接: %s\n", start.QRCodeIndexURL)
-		fmt.Printf("  有效期至: %s（过期会自动刷新）\n", start.ExpireAt.Local().Format("2006-01-02 15:04:05"))
-		fmt.Println("等待登录确认中...")
+		fmt.Println("请使用手机豆包 App 扫描下方二维码并确认登录：")
+		if qrText, qrErr := doubao.RenderTerminalQR(start.QRCodeDataURI); qrErr == nil {
+			fmt.Print(qrText)
+		} else {
+			log.Warn("终端渲染二维码失败: %v", qrErr)
+			fmt.Fprintf(os.Stderr, "终端渲染二维码失败: %v\n", qrErr)
+		}
+		if savedPath, saveErr := doubao.SaveQRCodeImage(start.QRCodeDataURI, qrImagePath); saveErr == nil {
+			fmt.Printf("二维码图片（终端无法扫码时使用，登录结束后自动删除）: %s\n", savedPath)
+		} else {
+			log.Warn("保存二维码图片失败: %v", saveErr)
+			fmt.Fprintf(os.Stderr, "保存二维码图片失败: %v\n", saveErr)
+		}
+		fmt.Printf("二维码有效期至: %s（过期会自动刷新）\n", start.ExpireAt.Local().Format("2006-01-02 15:04:05"))
+		fmt.Println("等待扫码确认登录中...")
 
 		var poll *doubao.QRPollResult
 		lastStatus := ""
