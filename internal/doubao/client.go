@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,15 +22,17 @@ import (
 const (
 	BaseURL         = "https://www.doubao.com"
 	AccountsBaseURL = "https://accounts.doubao.com"
-	UserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36 SamanthaDoubao/2.41.12"
+	UserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.41.12 SamanExplorer"
 	Aid             = "582478"
+	WebAid          = "497858"
 
 	CampaignGroupCode = "pc_incentive_task_mvp_v3"
 	DailySigninCode   = "daily_signin"
 
 	PCVersion       = "2.41.12"
-	RuntimeVersion  = "3.50.6"
-	ChromiumVersion = "147.0.7727.149"
+	WebPCVersion    = "2.38.7"
+	RuntimeVersion  = "5.76.40"
+	ChromiumVersion = "147.0.0.0"
 	Channel         = "win"
 )
 
@@ -125,9 +128,8 @@ func resolveDevice(auth config.AuthConfig) Device {
 	if dev.WebID == "" {
 		dev.WebID = deriveDigits("doubao-web:"+auth.SidGuard, 19)
 	}
-	if dev.TeaUUID == "" {
-		dev.TeaUUID = dev.DeviceID
-	}
+	// The official activity page sends web_id and tea_uuid with the same value.
+	dev.TeaUUID = dev.WebID
 	if dev.FP == "" {
 		dev.FP = "verify_" + dev.DeviceID
 	}
@@ -137,6 +139,11 @@ func resolveDevice(auth config.AuthConfig) Device {
 // URISigner signs a request URL and returns it with a_bogus appended.
 type URISigner interface {
 	SignURL(rawURL, cookieString string) (string, error)
+}
+
+// requestBodySigner is implemented by signers that include the POST body in a_bogus.
+type requestBodySigner interface {
+	SignRequestWithBody(method, rawURL, cookieString, body string) (string, error)
 }
 
 // Client calls signed Doubao web API endpoints using sid_guard and a pure-Go bdms signer.
@@ -202,8 +209,13 @@ func (c *Client) CookieHeader() string {
 	add("ttwid", c.auth.Ttwid)
 	add("odin_tt", c.auth.OdinTT)
 	add("passport_csrf_token", c.auth.PassportCSRFToken)
-	for k, v := range c.session {
-		add(k, v)
+	sessionKeys := make([]string, 0, len(c.session))
+	for k := range c.session {
+		sessionKeys = append(sessionKeys, k)
+	}
+	sort.Strings(sessionKeys)
+	for _, k := range sessionKeys {
+		add(k, c.session[k])
 	}
 	add("msToken", c.msToken)
 	return strings.Join(pairs, "; ")
@@ -212,32 +224,30 @@ func (c *Client) CookieHeader() string {
 type queryPair struct{ k, v string }
 
 func (c *Client) commonParams() []queryPair {
+	// Mirror the official activity page request (web profile): aid=497858,
+	// doubao_device_platform=web, empty os/device_id, web_id == tea_uuid.
 	return []queryPair{
 		{"version_code", "20800"},
 		{"language", "zh"},
 		{"device_platform", "web"},
-		{"doubao_device_platform", "desktop"},
-		{"aid", Aid},
-		{"os", "windows"},
-		{"real_aid", Aid},
+		{"doubao_device_platform", "web"},
+		{"aid", WebAid},
+		{"os", ""},
+		{"real_aid", WebAid},
 		{"pkg_type", "release_version"},
-		{"device_id", c.device.DeviceID},
-		{"pc_version", PCVersion},
-		{"doubao_pc_version", PCVersion},
+		{"device_id", ""},
+		{"pc_version", WebPCVersion},
+		{"doubao_pc_version", RuntimeVersion},
 		{"web_id", c.device.WebID},
 		{"tea_uuid", c.device.TeaUUID},
-		{"region", "CN"},
-		{"sys_region", "CN"},
+		{"region", ""},
+		{"sys_region", ""},
 		{"samantha_web", "1"},
 		{"web_platform", "desktop"},
 		{"use-olympus-account", "1"},
-		{"runtime", "web"},
-		{"runtime_version", RuntimeVersion},
-		{"client_platform", "pc_client"},
-		{"chromium_version", ChromiumVersion},
-		{"channel", Channel},
-		{"fp", c.device.FP},
 		{"web_tab_id", c.webTabID},
+		{"runtime_version", RuntimeVersion},
+		{"runtime", "web"},
 	}
 }
 
@@ -254,11 +264,14 @@ func encodePairs(pairs []queryPair) string {
 	return b.String()
 }
 
-func (c *Client) signURL(path string) (string, error) {
+func (c *Client) signURLWithBody(path, body string) (string, error) {
 	pairs := append(c.commonParams(), queryPair{"msToken", c.msToken})
 	raw := BaseURL + path + "?" + encodePairs(pairs)
 	if c.signer == nil {
 		return "", fmt.Errorf("signer is nil")
+	}
+	if bodySigner, ok := c.signer.(requestBodySigner); ok {
+		return bodySigner.SignRequestWithBody(http.MethodPost, raw, c.CookieHeader(), body)
 	}
 	return c.signer.SignURL(raw, c.CookieHeader())
 }
@@ -271,11 +284,8 @@ type envelope struct {
 }
 
 func (c *Client) postSigned(ctx context.Context, path string, body any, out any) (json.RawMessage, http.Header, error) {
-	signedURL, err := c.signURL(path)
-	if err != nil {
-		return nil, nil, err
-	}
 	var bodyBytes []byte
+	var err error
 	if body != nil {
 		bodyBytes, err = json.Marshal(body)
 		if err != nil {
@@ -283,6 +293,10 @@ func (c *Client) postSigned(ctx context.Context, path string, body any, out any)
 		}
 	} else {
 		bodyBytes = []byte("{}")
+	}
+	signedURL, err := c.signURLWithBody(path, string(bodyBytes))
+	if err != nil {
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, signedURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -305,6 +319,11 @@ func (c *Client) postSigned(ctx context.Context, path string, body any, out any)
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return nil, nil, fmt.Errorf("read response %s: %w", path, err)
+	}
+	// The server refreshes the msToken in x-ms-token; official pages reuse this
+	// token for subsequent signed requests (including landing/checkin).
+	if token := strings.TrimSpace(resp.Header.Get("x-ms-token")); token != "" {
+		c.msToken = token
 	}
 	logID := resp.Header.Get("x-tt-logid")
 	if resp.StatusCode == http.StatusUnauthorized || resp.Header.Get("x-tt-agw-login") == "0" {
@@ -334,6 +353,32 @@ func (c *Client) postSigned(ctx context.Context, path string, body any, out any)
 		}
 	}
 	return raw, resp.Header, nil
+}
+
+// LoadWebIdentity fetches the account's real web_id from the launch endpoint
+// and uses it as web_id/tea_uuid, matching the official activity page.
+func (c *Client) LoadWebIdentity(ctx context.Context) (string, error) {
+	raw, _, err := c.postSigned(ctx, "/alice/user/launch", map[string]any{}, nil)
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		Data struct {
+			Config struct {
+				WebID FlexString `json:"web_id"`
+			} `json:"config"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("decode launch response: %w", err)
+	}
+	webID := strings.TrimSpace(string(parsed.Data.Config.WebID))
+	if webID == "" {
+		return "", fmt.Errorf("launch response did not contain data.config.web_id")
+	}
+	c.device.WebID = webID
+	c.device.TeaUUID = webID
+	return webID, nil
 }
 
 // Heartbeat renews/checks the session using sid_guard only.

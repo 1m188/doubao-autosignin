@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -93,8 +94,18 @@ func TestHeartbeatAndSignedRequest(t *testing.T) {
 	if !aliceSeen {
 		t.Fatal("detail request not sent")
 	}
-	if !strings.Contains(aliceURL, "a_bogus=FAKE") || !strings.Contains(aliceURL, "msToken=") || !strings.Contains(aliceURL, "device_id=1234567890123456") {
-		t.Fatalf("signed URL missing expected params: %s", aliceURL)
+	for _, want := range []string{"a_bogus=FAKE", "msToken=", "aid=497858", "doubao_device_platform=web", "device_id=&", "web_id=", "tea_uuid="} {
+		if !strings.Contains(aliceURL, want) {
+			t.Fatalf("signed URL missing expected param %q: %s", want, aliceURL)
+		}
+	}
+	parsedURL, err := url.Parse(aliceURL)
+	if err != nil {
+		t.Fatalf("parse signed URL: %v", err)
+	}
+	q := parsedURL.Query()
+	if q.Get("web_id") == "" || q.Get("web_id") != q.Get("tea_uuid") {
+		t.Fatalf("web_id and tea_uuid must be equal: web_id=%q tea_uuid=%q", q.Get("web_id"), q.Get("tea_uuid"))
 	}
 	for _, want := range []string{"sid_guard=sg_test", "sessionid=sess123", "msToken=", "ttwid=ttwid_test"} {
 		if !strings.Contains(aliceCookie, want) {

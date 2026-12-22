@@ -135,6 +135,8 @@ func TestSigninAccountClaimsOnceAndNotifies(t *testing.T) {
 			return 200, map[string]string{"Set-Cookie": "sessionid=sess123; Path=/; Domain=.doubao.com"}, `{"message":"success","data":{"error_code":0}}`
 		}
 		switch req.Path {
+		case "/alice/user/launch":
+			return 200, nil, `{"code":0,"data":{"config":{"web_id":"1234567890123456789"}}}`
 		case "/alice/ug/campaign/v3/detail/":
 			detailCalls++
 			if detailCalls == 1 {
@@ -230,6 +232,8 @@ func TestSigninAccountAlreadySignedSkipsClaim(t *testing.T) {
 			return 200, map[string]string{"Set-Cookie": "sessionid=sess123; Path=/; Domain=.doubao.com"}, `{"message":"success","data":{"error_code":0}}`
 		}
 		switch req.Path {
+		case "/alice/user/launch":
+			return 200, nil, `{"code":0,"data":{"config":{"web_id":"1234567890123456789"}}}`
 		case "/alice/ug/campaign/v3/detail/":
 			return 200, nil, `{"code":0,"data":{"progress":{"total_amount":600},"tasks":[{"campaign_code":"daily_signin","task_kind":"daily_signin","task_status":3,"daily_checkin":{"checked_in_today":true,"continuous_days":1,"last_checkin_date":"2026-01-02","reward":{"reward_amount":400,"reward_type":"quota_grant"},"reward_status":3,"total_days":2}}]}}`
 		case "/alice/commerce/sale/subscription/quota/summary/":

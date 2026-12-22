@@ -51,7 +51,7 @@ function setInterval(fn, ms) { return 1; }
 function clearInterval() {}
 function queueMicrotask(fn) {}
 var navigator = {
-  userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36 SamanthaDoubao/2.41.12',
+  userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.41.12 SamanExplorer',
   appVersion: '5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36',
   platform: 'Win32', language: 'zh-CN', languages: ['zh-CN', 'zh'],
   plugins: { length: 5 }, mimeTypes: { length: 4 }, hardwareConcurrency: 8, deviceMemory: 8,
@@ -139,18 +139,18 @@ func initSignerVM() (*goja.Runtime, error) {
 	if _, err := vm.RunString(bdmsSDK); err != nil {
 		return nil, fmt.Errorf("load bdms sdk: %w", err)
 	}
-	if _, err := vm.RunString(`window.bdms.init({aid:582478,pageId:26930,paths:{include:['/alice','/passport'],exclude:[]},ic:13,ddrt:13});`); err != nil {
+	if _, err := vm.RunString(`window.bdms.init({aid:497858,pageId:26930,paths:{include:['/alice','/passport'],exclude:[]},ic:13,ddrt:13});`); err != nil {
 		return nil, fmt.Errorf("init bdms sdk: %w", err)
 	}
 	if _, err := vm.RunString(`
-function __signURL(rawURL, cookieString, method) {
+function __signURL(rawURL, cookieString, method, body) {
   __cookie = String(cookieString || '');
   __logs = [];
   var x = new XMLHttpRequest();
   x.open(String(method || 'POST'), String(rawURL), true);
   x.setRequestHeader('Content-Type', 'application/json');
   x.setRequestHeader('Agw-Js-Conv', 'str');
-  x.send('{}');
+  x.send(body === undefined || body === null ? '' : String(body));
   var fallback = '';
   for (var i = 0; i < __logs.length; i++) {
     if (__logs[i][0] === 'open') {
@@ -183,13 +183,20 @@ func (s *Signer) SignURL(rawURL, cookieString string) (string, error) {
 
 // SignRequest is like SignURL but signs the request using the given HTTP method.
 func (s *Signer) SignRequest(method, rawURL, cookieString string) (string, error) {
+	return s.SignRequestWithBody(method, rawURL, cookieString, "")
+}
+
+// SignRequestWithBody signs a request using the exact method, URL and POST body
+// that will be sent. bdms includes the query string, request body and User-Agent
+// in a_bogus, so POST bodies must be passed verbatim.
+func (s *Signer) SignRequestWithBody(method, rawURL, cookieString, body string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn, ok := goja.AssertFunction(s.vm.Get("__signURL"))
 	if !ok {
 		return "", fmt.Errorf("sign helper missing")
 	}
-	val, err := fn(goja.Undefined(), s.vm.ToValue(rawURL), s.vm.ToValue(cookieString), s.vm.ToValue(method))
+	val, err := fn(goja.Undefined(), s.vm.ToValue(rawURL), s.vm.ToValue(cookieString), s.vm.ToValue(method), s.vm.ToValue(body))
 	if err != nil {
 		return "", fmt.Errorf("sign URL: %w", err)
 	}

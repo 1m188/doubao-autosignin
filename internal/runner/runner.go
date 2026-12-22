@@ -111,6 +111,11 @@ func (r *Runner) SigninAccount(ctx context.Context, cfgPath string) SigninOutcom
 		return outcome
 	}
 	r.logInfo("[%s] 登录态检查成功", name)
+	if _, err := client.LoadWebIdentity(ctx); err != nil {
+		r.logWarn("[%s] 获取活动页 web_id 失败，使用配置中的设备参数: %v", name, err)
+	} else {
+		r.logInfo("[%s] 已获取当前账号活动页 web_id", name)
+	}
 
 	detail, err := client.GetCampaignDetail(ctx)
 	if err != nil {
@@ -262,6 +267,9 @@ func (r *Runner) StatusAccount(ctx context.Context, cfgPath string) StatusOutcom
 	if _, err := client.Heartbeat(ctx); err != nil {
 		outcome.Err = err
 		return outcome
+	}
+	if _, err := client.LoadWebIdentity(ctx); err != nil {
+		r.logWarn("[%s] 获取活动页 web_id 失败，使用配置中的设备参数: %v", name, err)
 	}
 	detail, err := client.GetCampaignDetail(ctx)
 	if err != nil {

@@ -101,8 +101,10 @@ func cmdLogin(ctx context.Context, log *logger.Logger, args []string) int {
 	qrImagePath := filepath.Join("logs", "login-qr.png")
 	defer func() { _ = os.Remove(qrImagePath) }()
 	var loginSigner doubao.LoginSigner
+	var clientSigner doubao.URISigner
 	if sg, sgErr := signer.New(); sgErr == nil {
 		loginSigner = sg
+		clientSigner = sg
 	} else {
 		log.Warn("初始化登录签名器失败，将使用未签名请求: %v", sgErr)
 	}
@@ -258,6 +260,16 @@ func cmdLogin(ctx context.Context, log *logger.Logger, args []string) int {
 		result.Auth.WebID = dev.WebID
 		result.Auth.TeaUUID = dev.TeaUUID
 		result.Auth.FP = dev.FP
+		if clientSigner != nil {
+			if probe := doubao.NewClient(nil, clientSigner, result.Auth, nil); probe != nil {
+				if _, hbErr := probe.Heartbeat(ctx); hbErr == nil {
+					if webID, wErr := probe.LoadWebIdentity(ctx); wErr == nil && webID != "" {
+						result.Auth.WebID = webID
+						result.Auth.TeaUUID = webID
+					}
+				}
+			}
+		}
 
 		if strings.TrimSpace(*cfgPath) != "" {
 			if err := config.SaveAuth(*cfgPath, result.Auth); err != nil {
